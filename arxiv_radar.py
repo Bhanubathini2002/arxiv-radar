@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -26,6 +27,12 @@ OPENAI_API = "https://api.openai.com/v1/chat/completions"
 ATOM = "{http://www.w3.org/2005/Atom}"
 
 SEEN_CAP = 5000  # keep the seen-IDs file from growing forever
+
+# arXiv rate-limits aggressively (HTTP 429); one throttled category must not
+# kill the whole digest. Retry transient failures, then skip the category.
+FETCH_ATTEMPTS = 4
+FETCH_BACKOFF_BASE = 15  # seconds; doubles each retry (15, 30, 60)
+FETCH_MAX_WAIT = 120  # cap on any single wait, incl. Retry-After
 
 
 def load_config():
@@ -56,8 +63,31 @@ def fetch_category(category, max_results):
         f"{ARXIV_API}?{params}",
         headers={"User-Agent": "arxiv-radar/1.0 (personal research digest)"},
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        tree = ET.fromstring(resp.read())
+    tree = None
+    for attempt in range(FETCH_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                tree = ET.fromstring(resp.read())
+            break
+        except urllib.error.HTTPError as e:
+            if e.code != 429 and e.code < 500:
+                raise
+            if attempt == FETCH_ATTEMPTS - 1:
+                raise
+            wait = FETCH_BACKOFF_BASE * (2 ** attempt)
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            if retry_after:
+                try:
+                    wait = max(wait, int(retry_after))
+                except ValueError:
+                    pass  # HTTP-date form; fall back to backoff
+            wait = min(wait, FETCH_MAX_WAIT)
+            print(
+                f"WARNING: arXiv HTTP {e.code} for {category} "
+                f"(attempt {attempt + 1}/{FETCH_ATTEMPTS}); retrying in {wait}s",
+                file=sys.stderr,
+            )
+            time.sleep(wait)
 
     papers = []
     for entry in tree.iter(f"{ATOM}entry"):
@@ -175,14 +205,29 @@ def main():
     seen = load_seen()
     seen_set = set(seen)
 
-    # 1. Fetch recent papers per category (arXiv asks for >=3s between requests)
+    # 1. Fetch recent papers per category (arXiv asks for >=3s between requests).
+    # A category that still fails after retries is skipped, not fatal — unless
+    # every category fails, in which case fail loudly instead of writing an
+    # empty digest that looks like "nothing new".
     all_papers, ids = [], set()
+    failed = []
     for cat in config["categories"]:
-        for p in fetch_category(cat, config.get("max_results_per_category", 100)):
+        try:
+            papers = fetch_category(cat, config.get("max_results_per_category", 100))
+        except Exception as e:
+            print(f"WARNING: skipping category {cat}: {e}", file=sys.stderr)
+            failed.append(cat)
+            continue
+        for p in papers:
             if p["id"] not in ids:
                 ids.add(p["id"])
                 all_papers.append(p)
         time.sleep(3)
+    if failed and len(failed) == len(config["categories"]):
+        print(f"ERROR: all categories failed to fetch: {', '.join(failed)}", file=sys.stderr)
+        sys.exit(1)
+    if failed:
+        print(f"WARNING: digest is missing categories: {', '.join(failed)}", file=sys.stderr)
 
     new_papers = [p for p in all_papers if p["id"] not in seen_set]
     print(f"Fetched {len(all_papers)} papers, {len(new_papers)} new.")
